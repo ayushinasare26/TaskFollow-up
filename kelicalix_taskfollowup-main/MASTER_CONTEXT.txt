@@ -1,0 +1,210 @@
+TASKFLOW (TaskFlow_BetaV0) — MASTER CONTEXT
+Last updated: 2026-01-09
+
+1) What this project is
+- TaskFlow is a team/task management platform built with Next.js 14 (App Router) and Supabase.
+- Core features (as implemented/iterated so far):
+  - Organizations and workspaces (aka groups/teams)
+  - Tasks with assignees + role semantics (incharge/sub-incharge/member)
+  - Task details modal with subtasks, attachments, team tab
+  - Notifications (inbox) for task assignment events
+  - Meeting-style tasks (task can be marked as meeting + link)
+
+2) Tech stack + architecture
+- Frontend:
+  - Next.js 14 (App Router)
+  - Client components for modals and interactive UX
+  - shadcn/ui (Radix-based components) + TailwindCSS utilities
+- Backend:
+  - Supabase Postgres for persistence
+  - Supabase Auth for identity
+  - Supabase Row Level Security (RLS) enabled on key tables
+- API layer:
+  - Next.js route handlers under app/api/*
+  - Uses normal server-side Supabase client for authenticated reads
+  - Uses Service Role Supabase client for privileged inserts/ops where RLS would block normal users
+
+3) Key domain concepts
+- Organization:
+  - A container for users/workspaces.
+- Workspace:
+  - A team/project group. Users are connected via workspace membership table.
+- Task:
+  - Belongs to a workspace (workspaceId)
+  - Has title, description, status, dueDate, priority
+  - Has assignees in task_assignees
+  - Can be a meeting (isMeeting + meetingLink)
+  - Has subtasks
+- Assignee / Member roles (IMPORTANT):
+  - Frontend roles:
+    - incharge
+    - sub-incharge
+    - member
+  - Database roles:
+    - owner
+    - reviewer
+    - assignee
+  - Mapping rules (authoritative):
+    - incharge     -> owner
+    - sub-incharge -> reviewer
+    - member       -> assignee
+
+4) Critical fixes made (high value context)
+
+4.1) Task assignees not saving (core/root cause fix)
+- Symptom:
+  - Frontend sends assignees, but task_assignees insert fails and assignees do not show.
+- Root cause:
+  - A DB trigger on task_assignees was calling set_college_from_user() and referenced NEW.created_by.
+  - task_assignees does not have created_by, causing insert error: “record \"new\" has no field \"created_by\"”.
+- Fix:
+  - Replaced trigger logic with set_college_from_task() which derives college_id from task_id (and/or user_id fallback).
+- File:
+  - scripts/fix-task-assignees-trigger.sql
+
+4.2) Team tab not showing members / roles mismatch
+- Symptom:
+  - Team members appear in backend or debug logs but not in UI team tab or are filtered out.
+- Root cause:
+  - Missing/incorrect role mapping between frontend roles and database roles.
+- Fix:
+  - In app/api/tasks/route.ts (POST create task): assignee insert includes correctly mapped db role.
+  - In lib/utils.ts: mapTaskAssigneesToMembers maps db roles back to frontend roles.
+
+4.3) Assigned user inbox not showing notifications
+- Symptom:
+  - Assigned user sees task on dashboard but inbox is empty.
+- Root cause:
+  - Notifications insert used wrong column names (task_id/read/type mismatch).
+- Fix:
+  - Use actual notifications schema:
+    - related_task_id (NOT task_id)
+    - is_read (NOT read)
+    - type must be an allowed enum value, used: 'task_assigned'
+
+4.4) “Unknown” user names / profile fetch timeout
+- Symptom:
+  - UI shows “Unknown” for other users.
+  - Auth provider profile fetch times out.
+- Root cause:
+  - RLS on user_profiles was too restrictive (college_id matching policy) and failed when users had NULL college_id.
+- Fix:
+  - Updated/introduced a permissive user_profiles select policy to:
+    - always allow reading own profile (id = auth.uid())
+    - allow workspace members to read each other (join workspace_members)
+  - IMPORTANT pitfall:
+    - Avoid RLS recursion by not querying user_profiles from a policy on user_profiles.
+    - Avoid querying auth.users in policies (permission denied).
+- File:
+  - scripts/fix-user-profiles-rls.sql
+
+4.5) Infinite recursion in RLS policy (what to avoid)
+- Symptom:
+  - 500 error: “infinite recursion detected in policy for relation user_profiles”
+- Root cause:
+  - Policy on user_profiles queried user_profiles (directly or via a function that reads it).
+- Resolution:
+  - Policy must not self-reference. Use auth.uid() and relationships in other tables.
+
+4.6) Permission denied for table users (what to avoid)
+- Symptom:
+  - 403/42501: “permission denied for table users”
+- Root cause:
+  - Policy attempted to read auth.users.
+- Resolution:
+  - Do not query auth.users from normal RLS policies.
+
+5) Current important implementation points
+
+5.1) Task creation flow (frontend -> API -> DB)
+- components/create-task-modal.tsx
+  - Builds taskData payload including:
+    - assignees: members.map(m => ({ id: m.id, role: m.role }))
+    - dueDate: now supports optional time; if dueTime is provided, a Date with hours/minutes set is sent.
+- app/api/tasks/route.ts (POST)
+  - Creates task row
+  - Inserts task_assignees using service role client
+  - Inserts notifications for assignees (except creator)
+
+5.2) Profile enrichment for task assignees
+- app/api/tasks/route.ts
+  - enrichTasksWithProfiles() fetches user_profiles for all assignee user_ids
+  - attaches to each task_assignees entry as user_profiles field
+
+5.3) Task member mapping
+- lib/utils.ts
+  - mapTaskAssigneesToMembers() maps task_assignees + user_profiles into frontend TaskMember
+  - Includes role mapping back to frontend vocabulary
+
+6) UI / UX work completed
+
+6.1) Progress bar removal
+- The main task progress bar was removed from the task detail modal because it was not meaningful at the time.
+- Note: Subtasks may still keep progress fields/UI, which can remain useful.
+
+6.2) Task time selection
+- Added optional due time in Create Task modal.
+- If a time is selected, the dueDate sent to backend includes that time.
+
+6.3) Task detail modal enhancement
+- Improved visual hierarchy and usability:
+  - Gradient header by status
+  - Status badge
+  - Info chips for priority/due/meeting/team size
+  - Quick status action buttons
+  - Card layout for description/timeline/meeting/team
+
+7) Operational/debugging notes
+
+7.1) Service role usage
+- The service role key is used server-side for inserts that should bypass RLS.
+- Ensure these env vars exist:
+  - NEXT_PUBLIC_SUPABASE_URL
+  - SUPABASE_SERVICE_ROLE_KEY
+
+7.2) Common debugging workflow
+- If a UI shows missing assignees/members/Unknown names:
+  - Check task_assignees rows exist for task_id
+  - Check user_profiles rows exist for assignee user_ids
+  - Check RLS policies for user_profiles + task_assignees
+  - Confirm role mapping on insert and on display
+  - Confirm notifications schema matches insert payload
+
+7.3) Browser console warnings
+- Warnings like extra attributes data-gr-ext-installed are typically browser extensions (e.g. Grammarly).
+
+8) Files of interest (high leverage)
+- app/api/tasks/route.ts
+  - Task create/list logic, assignee insertion, notifications insert, profile enrichment
+- components/create-task-modal.tsx
+  - Task creation UI and payload construction (due time)
+- components/task-detail-modal.tsx
+  - Task display UI, team tab, subtasks, attachments
+- lib/utils.ts
+  - Mapping helpers (esp. role mapping)
+- scripts/fix-task-assignees-trigger.sql
+  - DB trigger fix for task_assignees
+- scripts/fix-user-profiles-rls.sql
+  - RLS policy fix for user_profiles
+- app/api/debug/route.ts
+  - Debug endpoint used during investigation (verifies DB state)
+
+9) Known open items / future plans (suggested)
+- Inbox/notifications polishing:
+  - Ensure inbox page correctly reads notifications, supports marking read/unread, and filters per org/workspace if needed.
+- Reduce console logging in production:
+  - Consider gating debug logs behind NODE_ENV or a DEBUG flag.
+- Clean up unused props:
+  - onProgressChange is still passed to TaskDetailModal call sites but no longer used after removing task progress.
+- Ensure all users have consistent college_id/org_id initialization:
+  - If college-scoped features are desired, implement a reliable onboarding step or trigger to set these fields.
+- Add server-side validation and error surfaces:
+  - Validate assignees ids, workspace permissions, and notification insert failures.
+
+10) Important warnings / pitfalls
+- RLS policies must not self-reference the same table, or you risk infinite recursion.
+- Avoid querying auth.users in policies.
+- When schema differs from assumed names, inserts will silently fail or return schema cache errors.
+  - Example: notifications uses related_task_id + is_read.
+
+END OF MASTER CONTEXT
